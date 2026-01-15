@@ -2,33 +2,47 @@ import os
 import json
 import csv
 import scrapy
-import mimetypes        # pre save_csv_report()
+import mimetypes
 from urllib.parse import urljoin, urlparse
 from scrapy.crawler import CrawlerProcess
 from pathlib import Path
-import pdb
 
 # ---------------------------------------------------------
 # GLOBAL SETTINGS
 # ---------------------------------------------------------
 
 DOMAINS = [
-    "puncovyurad.sk"
-    # "soj.sk",
-    # "uvo.gov.sk",
+    #"puncovyurad.sk",
+    #"www.hbu.sk",
+    "www.soi.sk"
+    #"www.transpetrol.sk",
+    #"www.javys.sk",
+    #"www.spp.sk",
+    #"www.seas.sk",
+    #"www.zse.sk",
+    #"www.sseholding.sk",
+    #"www.vseholding.sk",
+    #"www.mhmanazment.sk",
+    #"www.siea.sk",
+    #"www.sario.sk",
+    #"muzeumobchodu.sk",
+    #"www.mhinvest2.sk",
+    #"www.mhinvest.sk",
+    #"www.njf.sk",
+    #"www.sbagency.sk",
+    #"rudnebane.sk",
+    #"valaliky.eu"
 ]
 
 FILE_EXTS = ["pdf", "doc", "docx", "xls", "xlsx", "csv"]
 
+DOWNLOAD_FILES = False
+
 # ---------------------------------------------------------
-# ZISTENIE ROOT PRIEČINKA PROJEKTU
+# PROJECT ROOT
 # ---------------------------------------------------------
 
 def find_project_root(start: Path | None = None) -> Path:
-    """
-    Walk up from start (or this file) until we find a .git directory.
-    Fallback: the last directory if nothing is found.
-    """
     if start is None:
         start = Path(__file__).resolve().parent
     current = start
@@ -47,8 +61,8 @@ PROJECT_ROOT = find_project_root(SCRIPT_DIR)
 # SCRAPY SPIDER 
 # ---------------------------------------------------------
 
-class FileSpider(scrapy.Spider):
-    name = "filespider"
+class LayoutSpider(scrapy.Spider):
+    name = "layoutSpider"
 
     def __init__(self, domain=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -59,81 +73,138 @@ class FileSpider(scrapy.Spider):
         # priečinky
         self.domain_dir = PROJECT_ROOT / "downloads" / domain
         self.files_dir = self.domain_dir / "files"
-
         os.makedirs(self.files_dir, exist_ok=True)
 
-        # štruktúra JSON stromu
-        self.index = []
-        self.contents = {}
+        # štruktúra JSON grafu
+        self.nodes = []
+        self.edges = set()
+        self.url_to_id = {}
 
-        # visited set
-        self.visited = set()
+        # kontrolne vypisy
+        self.pages_crawled = 0
+        self.files_found = 0
 
-    # -----------z danej url prejde stranku (maly refaktor)------------------------------------------
+    # ------------------------------------------------------
     def parse(self, response):
-        url = response.url
 
-        if url in self.visited:
-            return
-        self.visited.add(url)
+        # kontrolny vypis 
+        self.pages_crawled += 1
+        if self.pages_crawled % 100 == 0:
+            print(f"\n[CRAWLER] Spracovaných stránok: {self.pages_crawled} | Aktuálna: {response.url}\n")
 
-        page_id = f"page_{len(self.contents) + 1}"
 
-        # extrahovanie odkazov
+        current_id = self.get_or_create_node(response.url)
+        current_node = self.nodes[current_id]
+        current_node["httpStatus"] = response.status 
+
         links = response.css("a::attr(href)").getall()
-        full_links = [urljoin(url, link) for link in links]
 
-        # pridanie obsahu do JSON
-        self.contents[page_id] = {
-            "url": url,
-            "links": [],
-            "files": []
-        }
+        for href in links:
+            full_url = urljoin(response.url, href)
+            parsed = urlparse(full_url)
+            clean_url = parsed._replace(fragment="").geturl()
 
-        node = {"id": page_id, "url": url, "children": []}
+            target_id = self.get_or_create_node(clean_url)
 
-        # spracovanie linkov
-        for link in full_links:
-            parsed = urlparse(link)
-            ext = parsed.path.split(".")[-1].lower()
+            self.edges.add((current_id, target_id))
+            target_node = self.nodes[target_id]
 
-            # súbor na stiahnutie
-            if ext in FILE_EXTS:
-                filename = os.path.basename(parsed.path)
-                filepath = self.files_dir / filename
+            # vypis
+            if target_node["content"] == "data":
+                self.files_found += 1
+                print(f"[FILE] Nájdený súbor #{self.files_found}: {clean_url}")
 
-                self.contents[page_id]["files"].append(str(filepath))
-
+            # stahovanie suborov
+            if (
+                DOWNLOAD_FILES
+                and target_node["content"] == "data"
+                and target_node.get("localPath") is None
+            ):
                 yield scrapy.Request(
-                    link,
+                    clean_url,
                     callback=self.save_file,
-                    meta={"filepath": filepath}
+                    meta={"node_id": target_id},
+                    dont_filter=True
                 )
-                continue
 
-            # normálna stránka v rovnakej doméne
-            if self.domain in parsed.netloc:
-                self.contents[page_id]["links"].append(link)
-                yield scrapy.Request(link, callback=self.parse)
-                # pridaj do stromu
-                node["children"].append({"url": link})
+            # crawl len interné stránky
+            if target_node["content"] == "page" and target_node["inDomain"]:
+                yield scrapy.Request(clean_url, callback=self.parse)
 
-        self.index.append(node)
+
+    # ------------------------------------------------------
+    def get_or_create_node(self, url: str) -> int:
+        if url in self.url_to_id:
+            return self.url_to_id[url]
+
+        parsed = urlparse(url)
+        in_domain = parsed.netloc == self.domain
+
+        path = parsed.path.lstrip("/") or "index"
+        ext = path.split(".")[-1].lower()
+        is_data = ext in FILE_EXTS
+
+        node_id = len(self.nodes)
+
+        # -------- DATA NODE --------
+        if is_data:
+            node = {
+                "id": node_id,
+                "url": path if in_domain else url,
+                "content": "data",
+                "contentType": ext,
+                "localPath": None,
+                "inDomain": in_domain
+            }
+
+        # -------- PAGE / INTERNAL --------
+        elif in_domain:
+            node = {
+                "id": node_id,
+                "url": path,
+                "content": "page",
+                "inDomain": True,
+                "isOrphan": True,
+                "isDeadend": True
+            }
+
+        # -------- PAGE / EXTERNAL --------
+        else:
+            node = {
+                "id": node_id,
+                "url": url,
+                "content": "page",
+                "inDomain": False
+            }
+
+        self.nodes.append(node)
+        self.url_to_id[url] = node_id
+        return node_id
 
     # -----------------------------------------------------
     def save_file(self, response):
-        filepath = response.meta["filepath"]
+        node_id = response.meta["node_id"]
+        node = self.nodes[node_id]
+
+        filename = os.path.basename(urlparse(response.url).path)
+        filepath = self.files_dir / filename
+
         with open(filepath, "wb") as f:
             f.write(response.body)
-        print(f"Downloaded: {filepath}")
+
+        node["localPath"] = str(filepath.relative_to(self.domain_dir))
+        node["httpStatus"] = response.status
+
+        self.logger.info(f"Downloaded: {filepath}")
 
 
     # -----------------------------------------------------
     def save_csv_report(self):
         '''
-        page_id     unikátne ID stránky
+        file_id     ID súboru
         filename	názov súboru 
         file_ext	prípona / formát 
+        page_id     ID stránky, kde sa súbor nachádza
         page_url	URL stránky, kde sa súbor nachádza
         file_path	cesta k uloženému súboru (downloads/<domain>/files/...)
         file_size 	veľkosť súboru v bajtoch
@@ -143,36 +214,100 @@ class FileSpider(scrapy.Spider):
 
         with open(csv_path, "w", newline="", encoding="utf-8") as csvfile:
             writer = csv.writer(csvfile)
-            writer.writerow(["page_id", "filename", "file_ext", "page_url", "file_path", "file_size", "mime_type"])
 
-            for page_id, data in self.contents.items():
-                for file_path_str in data["files"]:
-                    file_path = Path(file_path_str)
-                    filename = file_path.name
-                    file_ext = file_path.suffix[1:]
-                    size = file_path.stat().st_size if file_path.exists() else ""
-                    mime_type = mimetypes.guess_type(filename)[0] or ""
-                    writer.writerow([page_id, filename, file_ext, data["url"], file_path_str, size, mime_type])
+            writer.writerow([
+                "file_id",
+                "filename",
+                "file_ext",
+                "page_id",
+                "page_url",
+                "file_path",
+                "file_size",
+                "mime_type"
+            ])
+
+            # pre každý uzol, ktorý je dátový súbor
+            for node in self.nodes:
+                if node["content"] != "data":
+                    continue
+
+                file_id = node["id"]
+                if node.get("localPath"):
+                    file_path = self.domain_dir / node["localPath"]
+                else:
+                    file_path = self.files_dir / os.path.basename(node["url"])
+                
+                filename = file_path.name if file_path.exists() else os.path.basename(node["url"])
+                file_ext = node.get("contentType", "")
+                file_size = file_path.stat().st_size if file_path.exists() else ""
+                mime_type = mimetypes.guess_type(filename)[0] or ""
+
+                # nájdi stránky, ktoré na tento súbor odkazujú
+                for src, dst in self.edges:
+                    if dst == file_id:
+                        page = self.nodes[src]
+
+                        writer.writerow([
+                            file_id,
+                            filename,
+                            file_ext,
+                            page["id"],
+                            page["url"],
+                            str(file_path.relative_to(self.domain_dir)) if file_path.exists() else "",
+                            file_size,
+                            mime_type
+                        ])
 
         print(f"CSV report uložený: {csv_path}")
 
 
     # -----------------------------------------------------
     def closed(self, reason):
-        """Uloženie JSON + CSV po dokončení scrapovania domény."""
-        json_path = self.domain_dir / "site_structure.json"
+        """Uloženie JSON + CSV."""
+        self._finalize_graph()
 
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {"index": self.index, "contents": self.contents},
-                f,
-                indent=2,
-                ensure_ascii=False
-            )
+        layout = {
+            "nodes": self.nodes,
+            "edges": [list(e) for e in sorted(self.edges)]
+        }
 
-        print(f"\nJSON uložený: {json_path}\n")
+        output_path = self.domain_dir / "layout.json"
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(layout, f, indent=2, ensure_ascii=False)
+
+        print(f"\nlayout.json uložený: {output_path}\n")
 
         self.save_csv_report()
+
+        print("\n--- CRAWLING UKONČENÝ ---")
+        print(f"Stránky celkom: {self.pages_crawled}")
+        print(f"Súbory celkom: {self.files_found}")
+        print(f"Uzly: {len(self.nodes)}")
+        print(f"Vzťahy (edges): {len(self.edges)}")
+        print("------------------------\n")
+
+
+    # -----------------------------------------------------
+    def _finalize_graph(self):
+        incoming = {}
+        outgoing = {}
+
+        for node in self.nodes:
+            if node["content"] == "page" and node["inDomain"]:
+                incoming[node["id"]] = 0
+                outgoing[node["id"]] = 0
+
+        for a, b in self.edges:
+            if a in outgoing:
+                outgoing[a] += 1
+            if b in incoming:
+                incoming[b] += 1
+
+        for node in self.nodes:
+            if node["content"] == "page" and node["inDomain"]:
+                node_id = node["id"]
+                node["isOrphan"] = incoming[node_id] == 0
+                node["isDeadend"] = outgoing[node_id] == 0
 
 
 # ---------------------------------------
@@ -184,11 +319,14 @@ def main():
         "USER_AGENT": "Mozilla/5.0",
         "ROBOTSTXT_OBEY": True,
         "DOWNLOAD_DELAY": 0.5,
+
+        "LOG_ENABLED": False,
     })
 
     
     for domain in DOMAINS:
-        process.crawl(FileSpider, domain=domain)
+        print(f"\nSpracovávam doménu: {domain}\n")
+        process.crawl(LayoutSpider, domain=domain)
 
     process.start()
 
